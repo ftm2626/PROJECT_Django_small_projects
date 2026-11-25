@@ -1,6 +1,6 @@
 from datetime import datetime
 from ninja import NinjaAPI,Schema
-from .models import Trip   
+from .models import Trip, Breadcrumb
 from django.db import IntegrityError
 from django.shortcuts import get_object_or_404
 
@@ -26,6 +26,20 @@ class TripOut(Schema):
 
 class ErrorOut(Schema):
     detail: str
+class BreadcrumbIn(Schema):
+    latitude:float
+    longitude:float
+    speed : float = 0.0
+
+class BreadcrumbOut(Schema):
+    id:int 
+    latitude:float
+    longitude:float
+    speed : float
+    recorded_at:datetime
+
+class TripReplayOut(TripOut):
+    breadcrumbs:list[BreadcrumbOut]
     
 @api.post("/trips",response={201:TripOut,409:ErrorOut})
 def create_trip(request,payload:TripIn):
@@ -40,8 +54,12 @@ def list_trips(request):
     trips=Trip.objects.all()
     return trips
 
+@api.get("/trips/breadcrumbs",response=list[BreadcrumbOut])
+def list_breadcrumb(request):
+    breadcrumb = Breadcrumb.objects.all()
+    return breadcrumb
 
-@api.get("/trip/{trip_id}",response=TripOut)
+@api.get("/trips/{trip_id}",response=TripOut)
 def get_trip(request, trip_id:int):
     return get_object_or_404(Trip, id=trip_id)
 
@@ -59,8 +77,22 @@ def update_trip(request, trip_id:int, payload:TripPatchIn):
     return 200,trip
 
 
-@api.delete("/trip/{trip_id}",response={204:None})
+@api.delete("/trips/{trip_id}",response={204:None})
 def delete_trip(request, trip_id:int):
-    trip = get_object_or_404(trip,id=trip_id)
+    trip = get_object_or_404(Trip,id=trip_id)
     trip.delete()
     return 204, None
+
+
+
+@api.post("/trips/{trip_id}/breadcrumbs",response={201:BreadcrumbOut})
+def add_breadcrumb(request,trip_id:int,payload:BreadcrumbIn):
+    trip = get_object_or_404(Trip,id=trip_id)
+    point = Breadcrumb.objects.create(trip=trip,**payload.model_dump())
+    return 201, point
+
+
+@api.get("/trips/{trip_id}/replay",response=TripReplayOut)
+def get_trip_replay(request, trip_id:int):
+    trip = get_object_or_404(Trip.objects.prefetch_related("breadcrumbs"),id = trip_id)
+    return trip
