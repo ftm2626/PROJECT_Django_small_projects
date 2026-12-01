@@ -1,8 +1,10 @@
 from datetime import datetime
-from ninja import NinjaAPI,Schema
+from ninja import NinjaAPI,Schema, Field
 from .models import Trip, Breadcrumb
 from django.db import IntegrityError
 from django.shortcuts import get_object_or_404
+from django.db.models import Count
+from .utils import calculate_route_distance
 
 api = NinjaAPI()
 
@@ -22,14 +24,15 @@ class TripOut(Schema):
     trip_code:str  
     driver_name:str
     status:str
+    point_count: int = 0
     created_at:datetime
 
 class ErrorOut(Schema):
     detail: str
 class BreadcrumbIn(Schema):
-    latitude:float
-    longitude:float
-    speed : float = 0.0
+    latitude:float=Field(...,ge=-90.0,le=90.0)
+    longitude:float=Field(...,ge=-180.0,le=180.0)
+    speed : float = Field(0.0,ge=0.0)
 
 class BreadcrumbOut(Schema):
     id:int 
@@ -38,8 +41,39 @@ class BreadcrumbOut(Schema):
     speed : float
     recorded_at:datetime
 
+# class TripReplayOut(TripOut):
+#     breadcrumbs:list[BreadcrumbOut]
+
+
+class GeoJsonLineString(Schema):
+    type:str = "LineString"
+    coordinates : list[list[float]]
+
 class TripReplayOut(TripOut):
-    breadcrumbs:list[BreadcrumbOut]
+    max_speed: float
+    total_distance_km: float
+    geojson: GeoJsonLineString
+    breadcrumbs: list[BreadcrumbOut]
+
+    @staticmethod
+    def resolve_point_count(obj):
+        return len(obj.breadcrumbs.all())
+
+    @staticmethod
+    def resolve_max_speed(obj):
+        points = obj.breadcrumbs.all()
+        return max((p.speed for p in points), default=0.0)
+
+    @staticmethod
+    def resolve_total_distance_km(obj):
+        return calculate_route_distance(list(obj.breadcrumbs.all()))
+
+    @staticmethod
+    def resolve_geojson(obj):
+        # GeoJSON spec strictly requires [longitude, latitude] order (X, Y)
+        coords = [[p.longitude, p.latitude] for p in obj.breadcrumbs.all()]
+        return {"type": "LineString", "coordinates": coords}
+
     
 @api.post("/trips",response={201:TripOut,409:ErrorOut})
 def create_trip(request,payload:TripIn):
@@ -50,9 +84,13 @@ def create_trip(request,payload:TripIn):
     return 201,trip
 
 @api.get("/trips",response=list[TripOut])
-def list_trips(request):
-    trips=Trip.objects.all()
-    return trips
+def list_trips(request,status:str|None=None):
+    queryset = Trip.objects.annotate(point_count=Count("breadcrumbs"))
+
+    if status:
+        queryset = queryset.filter(status=status)
+
+    return queryset
 
 @api.get("/trips/breadcrumbs",response=list[BreadcrumbOut])
 def list_breadcrumb(request):
@@ -90,6 +128,18 @@ def add_breadcrumb(request,trip_id:int,payload:BreadcrumbIn):
     trip = get_object_or_404(Trip,id=trip_id)
     point = Breadcrumb.objects.create(trip=trip,**payload.model_dump())
     return 201, point
+
+@api.post("/trips/{trip_id}/breadcrumbs/batch",response={201:list[BreadcrumbOut]})
+def add_breadcrumbs_batch(request, trip_id:int, payload:list[BreadcrumbIn]):
+    trip = get_object_or_404(Trip, id = trip_id)
+
+    points = [
+        Breadcrumb(trip=trip,**item.model_dump())
+        for item in payload
+    ]
+
+    created_points = Breadcrumb.objects.bulk_create(points)
+    return 201 ,created_points
 
 
 @api.get("/trips/{trip_id}/replay",response=TripReplayOut)
